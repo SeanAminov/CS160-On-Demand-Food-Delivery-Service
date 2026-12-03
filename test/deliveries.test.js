@@ -69,7 +69,16 @@ describe('Deliveries & Robot Pathway Trips API', () => {
     await pool.end();
   });
 
-  test('GET /maps-key returns API key payload', async () => {
+  test('GET /maps-key refuses anyone who is not logged in', async () => {
+    testSessionUser = null;
+    const res = await fetch(`${baseUrl}/maps-key`);
+    assert.strictEqual(res.status, 401);
+    const data = await res.json();
+    assert.ok(!('apiKey' in data));
+  });
+
+  test('GET /maps-key returns API key payload once logged in', async () => {
+    testSessionUser = { user_id: 1, role: 'customer', name: 'Shopper' };
     const res = await fetch(`${baseUrl}/maps-key`);
     assert.strictEqual(res.status, 200);
     const data = await res.json();

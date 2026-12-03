@@ -24,8 +24,11 @@ async function getCartId(req, res) {
       if (rows.length > 0) {
         return rows[0].cart_id;
       }
-      const [result] = await pool.query('INSERT INTO Carts (user_id) VALUES (?)', [userId]);
-      return result.insertId;
+      // Two requests at once can both find no cart. IGNORE lets the second one skip making
+      // a duplicate, and then both read the cart that was made.
+      await pool.query('INSERT IGNORE INTO Carts (user_id) VALUES (?)', [userId]);
+      const [made] = await pool.query('SELECT cart_id FROM Carts WHERE user_id = ?', [userId]);
+      return made[0].cart_id;
     }
   }
   res.status(401).json({ error: 'Please log in to use your cart.' });
@@ -123,6 +126,7 @@ router.post('/cart/items', async (req, res) => {
   if (!Number.isInteger(productId) || !isValidQuantity(quantity)) {
     return res.status(400).json({ error: 'Invalid product or quantity.' });
   }
+  const conn = await pool.getConnection();
   try {
     const stock = await getStock(productId);
     if (stock === null) {
@@ -130,30 +134,41 @@ router.post('/cart/items', async (req, res) => {
     }
     const cartId = await getCartId(req, res);
     if (!cartId) return;
-    const [existing] = await pool.query(
+
+    // Lock the cart while adding, so two adds at once, like a double click, take turns.
+    // Otherwise both could find the item missing and both try to put it in the cart.
+    await conn.beginTransaction();
+    await conn.query('SELECT cart_id FROM Carts WHERE cart_id = ? FOR UPDATE', [cartId]);
+    const [existing] = await conn.query(
       'SELECT quantity FROM CartItems WHERE cart_id = ? AND product_id = ?', [cartId, productId]
     );
     const newQuantity = (existing.length > 0 ? existing[0].quantity : 0) + quantity;
     if (newQuantity > stock) {
+      await conn.rollback();
       return res.status(409).json({ error: `Only ${stock} left in stock.` });
     }
     const tooHeavy = await checkWeight(cartId, productId, newQuantity);
     if (tooHeavy) {
+      await conn.rollback();
       return res.status(409).json({ error: tooHeavy });
     }
     if (existing.length > 0) {
-      await pool.query(
+      await conn.query(
         'UPDATE CartItems SET quantity = ? WHERE cart_id = ? AND product_id = ?', [newQuantity, cartId, productId]
       );
     } else {
-      await pool.query(
+      await conn.query(
         'INSERT INTO CartItems (cart_id, product_id, quantity) VALUES (?, ?, ?)', [cartId, productId, quantity]
       );
     }
+    await conn.commit();
     res.json(await buildCart(cartId));
   } catch (error) {
+    await conn.rollback();
     console.error('Cart Error: ', error);
     res.status(500).json({ error: 'Could not add the item.' });
+  } finally {
+    conn.release();
   }
 });
 

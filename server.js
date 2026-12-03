@@ -4,7 +4,7 @@ const path = require('path');
 const pool = require('./db');
 const { initializeDatabase } = require('./db');
 const { loginVerification, roleVerification } = require('./auth');
-
+const { finishDueDeliveries } = require('./finish-deliveries');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -85,6 +85,10 @@ initializeDatabase()
     app.listen(PORT, () => {
       console.log(`Server running at http://localhost:${PORT}`);
     });
+    // Marks orders delivered and trips finished once their robot's planned time has
+    // passed, so it happens even when nobody has a page open
+    finishDueDeliveries();
+    setInterval(finishDueDeliveries, 30 * 1000);
   })
   .catch((error) => {
     console.error('Could not set up the database. Check that MySQL is running and that .env is right.');

@@ -160,10 +160,29 @@ CREATE TABLE IF NOT EXISTS OrderItems (
     quantity INT NOT NULL,
     unit_price DECIMAL(10,2) NOT NULL,
     unit_weight DECIMAL(8,2) NOT NULL,
+    packed_quantity INT NOT NULL DEFAULT 0,
     FOREIGN KEY (order_id) REFERENCES Orders(order_id)
         ON DELETE CASCADE,
     FOREIGN KEY (product_id) REFERENCES Products(product_id)
 );
+
+-- Add packed_quantity when upgrading an existing database. It's how many of each item
+-- an employee has packed so far, so leaving the packing page doesn't lose them.
+SET @packed_column_exists = (
+    SELECT COUNT(*)
+    FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'OrderItems'
+      AND COLUMN_NAME = 'packed_quantity'
+);
+SET @add_packed_column_sql = IF(
+    @packed_column_exists = 0,
+    'ALTER TABLE OrderItems ADD COLUMN packed_quantity INT NOT NULL DEFAULT 0',
+    'SELECT 1'
+);
+PREPARE add_packed_column_statement FROM @add_packed_column_sql;
+EXECUTE add_packed_column_statement;
+DEALLOCATE PREPARE add_packed_column_statement;
 
 CREATE TABLE IF NOT EXISTS Deliveries (
     delivery_id INT AUTO_INCREMENT PRIMARY KEY,

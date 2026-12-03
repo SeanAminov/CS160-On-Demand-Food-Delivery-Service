@@ -1,9 +1,11 @@
+const crypto = require('crypto');
 const express = require('express');
 const pool = require('../db');
 const { loginVerification, roleVerification } = require('../auth');
 const { checkAddress } = require('../address');
 const { notifyUser, notifyRoles, statusMessage } = require('../notify');
 const { cancelOrder } = require('../cancel-order');
+const { finishDueDeliveries } = require('../finish-deliveries');
 const Stripe = require('stripe');
 const router = express.Router();
 
@@ -60,62 +62,64 @@ router.post('/checkout', loginVerification, async (req, res) => {
     return res.status(400).json({ error: 'Please pick how the practice payment should go.' });
   }
 
-  // Retrieve user's cart
-  const [cartRows] = await pool.query('SELECT cart_id FROM Carts WHERE user_id = ?', [userId]);
-  if (cartRows.length === 0) {
-    return res.status(400).json({ error: 'Your cart is empty.' });
-  }
-  const cartId = cartRows[0].cart_id;
-
-  const [items] = await pool.query(`
-    SELECT ci.cart_item_id, ci.product_id, ci.quantity,
-           p.name, p.price, p.weight, i.quantity AS stock
-    FROM CartItems AS ci
-    JOIN Products AS p ON ci.product_id = p.product_id
-    JOIN Inventory AS i ON p.product_id = i.product_id
-    WHERE ci.cart_id = ?
-    ORDER BY ci.cart_item_id
-  `, [cartId]);
-
-  if (items.length === 0) {
-    return res.status(400).json({ error: 'Your cart is empty.' });
-  }
-
-  // Calculate pricing & weights
-  let subtotal = 0;
-  let totalWeight = 0;
-  for (const item of items) {
-    item.price = Number(item.price);
-    item.weight = Number(item.weight);
-    subtotal += item.price * item.quantity;
-    totalWeight += item.weight * item.quantity;
-  }
-
-  const deliveryFee = (items.length > 0 && totalWeight >= FREE_DELIVERY_LIMIT) ? DELIVERY_FEE : 0;
-  const taxAmount = Number((subtotal * TAX_RATE).toFixed(2));
-  const totalPrice = Number((subtotal + deliveryFee + taxAmount).toFixed(2));
-  totalWeight = Number(totalWeight.toFixed(2));
-  subtotal = Number(subtotal.toFixed(2));
-
-  // The cart pages stop this, but a manager may have made something heavier since it was added
-  if (totalWeight > MAX_CART_WEIGHT) {
-    return res.status(409).json({
-      error: `Your cart weighs ${totalWeight} lb, and one order can't go over ${MAX_CART_WEIGHT} lb since that's all one robot can carry. Please remove some items from your cart.`
-    });
-  }
-
-  // A manager may have changed a price or weight since the customer opened checkout.
-  // Never charge a different amount than the page showed them.
-  if (expected_total !== undefined && Number(expected_total) !== totalPrice) {
-    return res.status(409).json({
-      error: 'The total changed since you opened this page. Please check the new total and enter your card again.'
-    });
-  }
-
   const conn = await pool.getConnection();
   let payment = null;
   try {
     await conn.beginTransaction();
+
+    // Lock this customer's cart until the order is saved. If checkout gets sent twice at
+    // once, like from a second tab, the second one waits here. Then it finds the cart
+    // already empty and stops, so nobody is charged twice or gets two orders.
+    const [cartRows] = await conn.query('SELECT cart_id FROM Carts WHERE user_id = ? FOR UPDATE', [userId]);
+    const cartId = cartRows.length > 0 ? cartRows[0].cart_id : null;
+
+    const [items] = cartId === null ? [[]] : await conn.query(`
+      SELECT ci.cart_item_id, ci.product_id, ci.quantity,
+             p.name, p.price, p.weight, i.quantity AS stock
+      FROM CartItems AS ci
+      JOIN Products AS p ON ci.product_id = p.product_id
+      JOIN Inventory AS i ON p.product_id = i.product_id
+      WHERE ci.cart_id = ?
+      ORDER BY ci.cart_item_id
+    `, [cartId]);
+
+    if (items.length === 0) {
+      await conn.rollback();
+      return res.status(400).json({ error: 'Your cart is empty. If you just placed this order, it\'s under My Orders.' });
+    }
+
+    // Calculate pricing & weights
+    let subtotal = 0;
+    let totalWeight = 0;
+    for (const item of items) {
+      item.price = Number(item.price);
+      item.weight = Number(item.weight);
+      subtotal += item.price * item.quantity;
+      totalWeight += item.weight * item.quantity;
+    }
+
+    const deliveryFee = (items.length > 0 && totalWeight >= FREE_DELIVERY_LIMIT) ? DELIVERY_FEE : 0;
+    const taxAmount = Number((subtotal * TAX_RATE).toFixed(2));
+    const totalPrice = Number((subtotal + deliveryFee + taxAmount).toFixed(2));
+    totalWeight = Number(totalWeight.toFixed(2));
+    subtotal = Number(subtotal.toFixed(2));
+
+    // The cart pages stop this, but a manager may have made something heavier since it was added
+    if (totalWeight > MAX_CART_WEIGHT) {
+      await conn.rollback();
+      return res.status(409).json({
+        error: `Your cart weighs ${totalWeight} lb, and one order can't go over ${MAX_CART_WEIGHT} lb since that's all one robot can carry. Please remove some items from your cart.`
+      });
+    }
+
+    // A manager may have changed a price or weight since the customer opened checkout.
+    // Never charge a different amount than the page showed them.
+    if (expected_total !== undefined && Number(expected_total) !== totalPrice) {
+      await conn.rollback();
+      return res.status(409).json({
+        error: 'The total changed since you opened this page. Please check the new total and enter your card again.'
+      });
+    }
 
     // Verify stock availability with row-level locks.
     // This happens before the charge, so nobody pays for something we're out of.
@@ -147,6 +151,13 @@ router.post('/checkout', loginVerification, async (req, res) => {
         payment = { id: practiceId, status: 'succeeded' };
       }
     } else {
+      // The same card and the same cart always make the same key, so if this checkout
+      // somehow reaches Stripe twice, Stripe charges once and sends back the same payment.
+      // A different card or a changed cart makes a new key.
+      const idempotencyKey = 'ofs-checkout-' + crypto.createHash('sha256')
+        .update([userId, payment_method_id, Math.round(totalPrice * 100),
+          ...items.map((item) => `${item.cart_item_id}x${item.quantity}`)].join('|'))
+        .digest('hex');
       try {
         payment = await stripe.paymentIntents.create({
           amount: Math.round(totalPrice * 100),
@@ -156,7 +167,7 @@ router.post('/checkout', loginVerification, async (req, res) => {
           // Card payments only, so nobody gets sent to another website to pay
           automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
           description: `OFS order for user #${userId}`
-        });
+        }, { idempotencyKey });
       } catch (err) {
         if (err.type !== 'StripeCardError') {
           await conn.rollback();
@@ -299,10 +310,13 @@ router.post('/checkout', loginVerification, async (req, res) => {
 });
 
 // GET /orders (Customer gets own orders, Employee & Manager get all orders)
+// My Orders asks for ?mine=1, so employees and managers only see the orders they placed
+// there. The employee and manager pages leave it off to see every order.
 router.get('/orders', loginVerification, async (req, res) => {
   try {
+    await finishDueDeliveries();
     const user = req.session.user;
-    if (user.role === 'customer') {
+    if (user.role === 'customer' || req.query.mine === '1') {
       const [orders] = await pool.query(`
         SELECT o.order_id, o.user_id, o.subtotal, o.total_weight, o.delivery_fee, o.tax_amount,
                o.total_price, o.delivery_address, o.delivery_lat, o.delivery_lng, o.status,
@@ -342,6 +356,7 @@ router.get('/orders', loginVerification, async (req, res) => {
 // GET /orders/:id (Customer [own orders], Employee, Manager)
 router.get('/orders/:id', loginVerification, async (req, res) => {
   try {
+    await finishDueDeliveries();
     const user = req.session.user;
     const orderId = Number(req.params.id);
 
@@ -367,7 +382,7 @@ router.get('/orders/:id', loginVerification, async (req, res) => {
 
     const [items] = await pool.query(`
       SELECT oi.order_item_id, oi.product_id, oi.quantity, oi.unit_price, oi.unit_weight,
-             p.name, p.category, p.description, p.image_url
+             oi.packed_quantity, p.name, p.category, p.description, p.image_url
       FROM OrderItems AS oi
       JOIN Products AS p ON oi.product_id = p.product_id
       WHERE oi.order_id = ?

@@ -157,10 +157,22 @@ async function geocodeAddress(address) {
     throw new Error('Google Geocoding returned an invalid location.');
   }
 
+  // Google always gives back its closest match, even when that's a different street or
+  // ZIP code than the one typed in. The parts it found go back too, so address.js can
+  // check that they match what the customer typed.
+  const components = data.results[0].address_components || [];
+  const part = (type) => components.find((component) => component.types.includes(type));
+
   return {
     lat: Number(location.lat.toFixed(6)),
     lng: Number(location.lng.toFixed(6)),
-    formattedAddress: data.results[0].formatted_address
+    formattedAddress: data.results[0].formatted_address,
+    found: {
+      number: part('street_number')?.long_name || null,
+      street: part('route')?.long_name || null,
+      city: part('locality')?.long_name || null,
+      zip: part('postal_code')?.long_name || null
+    }
   };
 }
 

@@ -2,12 +2,15 @@ const express = require('express');
 const pool = require('../db');
 const { loginVerification, roleVerification } = require('../auth');
 const { cancelOrder } = require('../cancel-order');
+const { finishDueDeliveries } = require('../finish-deliveries');
 const router = express.Router();
 
 // Deleting an account turns it off instead of removing it, so its past orders and
 // payments stay in the records. Orders that haven't shipped are cancelled and refunded.
 // An order that's out for delivery can't be called back, so it has to arrive first.
 async function deleteAccount(userId) {
+  // An order whose robot already reached it counts as delivered, not out for delivery
+  await finishDueDeliveries();
   const [openOrders] = await pool.query(`
     SELECT order_id, status
     FROM Orders
@@ -89,6 +92,7 @@ router.delete('/profile', loginVerification, async (req, res) => {
 // yet, so the manager knows what deleting it would cancel
 router.get('/users', loginVerification, roleVerification('manager'), async (req, res) => {
   try {
+    await finishDueDeliveries();
     const [users] = await pool.query(`
       SELECT
         u.user_id, u.name, u.email, u.role, u.active, u.created_at,
