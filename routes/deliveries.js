@@ -271,8 +271,18 @@ router.put('/deliveries/:id/complete', loginVerification, roleVerification('empl
       WHERE do.delivery_id = ? AND o.status = 'Out for Delivery'
     `, [deliveryId]);
 
+    const changed = [];
     for (const order of orders) {
-      await conn.query('UPDATE Orders SET status = ? WHERE order_id = ?', [orderStatus, order.order_id]);
+      // The status check is part of the update, so an order the server just marked
+      // delivered (its robot already reached it) isn't changed again
+      const [result] = await conn.query(
+        "UPDATE Orders SET status = ? WHERE order_id = ? AND status = 'Out for Delivery'",
+        [orderStatus, order.order_id]
+      );
+      if (result.affectedRows === 0) {
+        continue;
+      }
+      changed.push(order);
       const msg = orderStatus === 'Delivered'
         ? `Order #${order.order_id} has been delivered by our robot!`
         : `Order #${order.order_id} delivery could not be completed. An employee will follow up.`;
@@ -280,9 +290,9 @@ router.put('/deliveries/:id/complete', loginVerification, roleVerification('empl
     }
 
     // A failed trip needs a manager to follow up with those customers
-    if (orderStatus === 'Failed' && orders.length > 0) {
-      const orderList = orders.map((order) => `#${order.order_id}`).join(', ');
-      const which = orders.length === 1 ? `Order ${orderList} needs` : `Orders ${orderList} need`;
+    if (orderStatus === 'Failed' && changed.length > 0) {
+      const orderList = changed.map((order) => `#${order.order_id}`).join(', ');
+      const which = changed.length === 1 ? `Order ${orderList} needs` : `Orders ${orderList} need`;
       await notifyRoles(conn, ['manager'], `Trip #${deliveryId} couldn't finish. ${which} a follow up.`, {
         link: '#/manager-orders'
       });
@@ -294,7 +304,7 @@ router.put('/deliveries/:id/complete', loginVerification, roleVerification('empl
       delivery_id: deliveryId,
       delivery_status: deliveryStatus,
       orders_status: orderStatus,
-      updated_orders: orders.map(o => o.order_id)
+      updated_orders: changed.map(o => o.order_id)
     });
   } catch (err) {
     await conn.rollback();
