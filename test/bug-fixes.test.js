@@ -19,6 +19,7 @@ const { hashPassword, loginVerification, roleVerification } = require('../auth')
 const { checkAddress, addressMismatch } = require('../address');
 const { finishDueDeliveries } = require('../finish-deliveries');
 const userRoutes = require('../routes/users');
+const cartRoutes = require('../routes/cart');
 const accountRoutes = require('../routes/accounts');
 const orderRoutes = require('../routes/orders');
 const deliveryRoutes = require('../routes/deliveries');
@@ -85,6 +86,7 @@ describe('Fixes for the bugs the other team found', () => {
     app.use(express.json());
     app.use(session({ secret: 'bug-fix-test-secret', resave: false, saveUninitialized: false }));
     app.use('/', userRoutes);
+    app.use('/', cartRoutes);
     app.use('/', accountRoutes);
     app.use('/', orderRoutes);
     app.use('/', deliveryRoutes);
@@ -215,6 +217,23 @@ describe('Fixes for the bugs the other team found', () => {
         { street: '201 E Santa Clara St', zip: '95113' },
         { number: '200', street: 'East Santa Clara Street', city: 'San Jose', zip: '95113' }
       ), /closest match/);
+    });
+  });
+
+  describe('Adding to the cart twice at the same time', () => {
+    test('Both adds count, like a double click on Add to cart, even for a brand new cart', async () => {
+      const customer = await makeAccount('Double Click', 'customer');
+      const cookie = await logIn(customer.email);
+
+      const responses = await Promise.all([
+        call('POST', '/cart/items', cookie, { productId, quantity: 1 }),
+        call('POST', '/cart/items', cookie, { productId, quantity: 1 })
+      ]);
+      assert.deepStrictEqual(responses.map((res) => res.status), [200, 200]);
+
+      const cart = await (await call('GET', '/cart', cookie)).json();
+      assert.strictEqual(cart.items.length, 1);
+      assert.strictEqual(cart.items[0].quantity, 2);
     });
   });
 
