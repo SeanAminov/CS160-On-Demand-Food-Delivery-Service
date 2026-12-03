@@ -257,7 +257,7 @@ The rest of the planned routes are in the API Design section of our Part 2 docum
 
 Everything planned for Part III is done: delivery routes and Google Maps (geocoding, multi-stop round-trip driving routes with traffic and the best stop order, the interactive map, and the trip simulation), password reset, account deletion, Docker, and testing with the test plan from Part 2. Our Part III document has the backlog with who did what, the meeting minutes, and the test results.
 
-For Part V we fixed the bugs another team found while testing our site: a different `DB_NAME` now works, streets and ZIP codes are checked against Google, checkout sent twice at once only charges once, the maps key is only for people who are logged in, cancelled orders don't show a route, orders are marked delivered once the robot reaches them, packing progress is saved, My Orders only shows your own orders and updates by itself, and the manager dashboard links to Accounts. `test/bug-fixes.test.js` tests them.
+For Part V we fixed the bugs another team found while testing our site: a different `DB_NAME` now works, streets and ZIP codes are checked against Google, checkout sent twice at once only charges once, the maps key is only for people who are logged in, cancelled orders don't show a route, orders are marked delivered once the robot reaches them, packing progress is saved, My Orders only shows your own orders and updates by itself, and the manager dashboard links to Accounts. Our own full test of the site afterward found one more: adding the same item twice at once, like a double click on Add to cart, failed one of the two, so we fixed that too. `test/bug-fixes.test.js` tests them.
 
 ## Working on the repo
 
