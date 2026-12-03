@@ -17,11 +17,19 @@ const config = {
 // The pool the routes use runs one at a time, which makes SQL injection harder.
 const pool = mysql.createPool(config);
 
+// schema.sql starts by making and picking food_delivery_db, so it still works when someone
+// runs it by hand in MySQL Workbench. The server makes and picks the database named in
+// DB_NAME itself, so it skips those lines. Otherwise the tables would always go into
+// food_delivery_db, even when DB_NAME names a different database.
+function schemaForConfiguredDatabase(schemaSql) {
+  return schemaSql.replace(/^\s*(CREATE DATABASE|USE)\s[^;]*;[ \t]*$/gim, '');
+}
+
 async function initializeDatabase() {
-  const schemaSql = fs.readFileSync(
+  const schemaSql = schemaForConfiguredDatabase(fs.readFileSync(
     path.join(__dirname, 'data', 'schema.sql'),
     'utf8'
-  );
+  ));
 
   const adminConnection = await mysql.createConnection({
     host: config.host,
@@ -43,3 +51,4 @@ async function initializeDatabase() {
 
 module.exports = pool;
 module.exports.initializeDatabase = initializeDatabase;
+module.exports.schemaForConfiguredDatabase = schemaForConfiguredDatabase;

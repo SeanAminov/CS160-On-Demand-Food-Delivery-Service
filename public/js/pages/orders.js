@@ -17,15 +17,46 @@ export default {
     }
 
     try {
-      const response = await fetch('/orders');
+      // mine=1 keeps this to the orders this person placed, even for employees and managers
+      const response = await fetch('/orders?mine=1');
       if (!response.ok) throw new Error('Could not load orders.');
       const orders = await response.json();
       renderOrders(app, orders);
+      keepStatusesFresh(app);
     } catch (err) {
       app.innerHTML = `<h1>My Orders</h1><p class="message">${err.message}</p>`;
     }
   },
 };
+
+// Each order's number and status, to tell when something changed
+function statusList(orders) {
+  return orders.map((order) => `${order.order_id}:${order.status}`).join(',');
+}
+
+// Checks for status changes every 15 seconds while My Orders is open, so packing, a robot
+// leaving, or a delivery shows up without reloading the page. It stops once the page is left.
+function keepStatusesFresh(app) {
+  const timer = setInterval(async () => {
+    if (!app.isConnected) {
+      clearInterval(timer);
+      return;
+    }
+    try {
+      const response = await fetch('/orders?mine=1');
+      if (!response.ok) return;
+      const orders = await response.json();
+      if (statusList(orders) !== app.dataset.statuses) {
+        renderOrders(app, orders);
+      }
+    } catch {
+      // It tries again on the next check
+    }
+  }, 15000);
+}
+
+// The route only means something while the order is still on its way to the customer
+const ROUTE_STATUSES = ['Pending', 'Preparing', 'Staged', 'Out for Delivery'];
 
 function getStatusBadge(status) {
   const colors = {
@@ -97,6 +128,7 @@ function renderProgressStepper(status) {
 
 // note is an optional message to show at the top, like after pressing Got My Order
 function renderOrders(app, orders, note = null) {
+  app.dataset.statuses = statusList(orders);
   if (orders.length === 0) {
     app.innerHTML = `
       <h1>My Orders</h1>
@@ -179,7 +211,7 @@ function renderOrders(app, orders, note = null) {
 
         <div style="display: flex; gap: 8px; flex-wrap: wrap;">
           <button class="button small toggle-items" data-id="${order.order_id}">View Order Items</button>
-          ${order.status !== 'Declined' ? `
+          ${ROUTE_STATUSES.includes(order.status) ? `
             <button
               class="button small ${order.status === 'Out for Delivery' ? 'primary' : ''} view-order-map"
               data-id="${order.order_id}"
@@ -291,7 +323,7 @@ function renderOrders(app, orders, note = null) {
 
       // Load the orders again so the new status shows everywhere on the page
       try {
-        const listRes = await fetch('/orders');
+        const listRes = await fetch('/orders?mine=1');
         renderOrders(app, await listRes.json(), message);
         window.scrollTo(0, 0);
       } catch {

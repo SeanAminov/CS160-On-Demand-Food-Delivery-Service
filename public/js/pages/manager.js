@@ -131,6 +131,22 @@ export default {
               View transactions →
             </span>
           </a>
+
+          <a
+            class="card manager-tool-card"
+            href="#/manager-accounts"
+          >
+            <h2>Accounts</h2>
+
+            <p class="muted">
+              See every customer and employee account, and
+              delete the ones that shouldn't be used anymore.
+            </p>
+
+            <span class="manager-tool-link">
+              Manage accounts →
+            </span>
+          </a>
         </div>
       </section>
 

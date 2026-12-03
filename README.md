@@ -79,7 +79,7 @@ Clone the repo with GitHub Desktop, or run this in a terminal:
 
 ### 5. The database
 
-You don't have to run anything for this. Every time the server starts, it runs `data/schema.sql`, which makes the `food_delivery_db` database, the tables, and the sample products if they're missing, and adds any new columns that have an "add if missing" step (see Changing the database below). It never deletes anything or makes duplicate products.
+You don't have to run anything for this. Every time the server starts, it runs `data/schema.sql`, which makes the database named in `DB_NAME` (`food_delivery_db` unless you change it), the tables, and the sample products if they're missing, and adds any new columns that have an "add if missing" step (see Changing the database below). It never deletes anything or makes duplicate products.
 
 MySQL just has to be running, and your MySQL password has to be in `.env` (next step). You can still open `data/schema.sql` in MySQL Workbench and run it yourself, and Workbench is handy for looking at the data.
 
@@ -101,7 +101,7 @@ Git ignores `.env`, so it never gets uploaded. Everyone makes their own. The dat
 
 **The Stripe keys:** the team shares one Stripe account in test mode, so no real money ever moves. Ask Sean for the keys in a private message. Never put them in the code, on GitHub, or in a public channel. The publishable key (`pk_test_`) is fine for browsers to see, but the secret key (`sk_test_`) can make charges and refunds, so it has to stay private. Without the keys the site still runs, and checkout uses a practice payment instead, where you pick whether it goes through or gets declined. Nothing is charged either way, so anyone can try the whole site without a Stripe account.
 
-**The Google Maps key:** used to find where each delivery address really is, plan each robot trip as a driving route with the best stop order, and show the Google map. The robot is a self-driving vehicle, so its route uses the traffic at the moment it leaves, each stop's time comes from that route, and the route map shows how many minutes traffic adds. The team shares one key, so ask Sean for it in a private message, the same as the Stripe keys. Without the key, the site still runs: addresses get approximate spots near downtown, routes come from the free OpenStreetMap road route server (which has no traffic), and the map uses OpenStreetMap.
+**The Google Maps key:** used to find where each delivery address really is (and turn down a street or ZIP code that doesn't match a real address), plan each robot trip as a driving route with the best stop order, and show the Google map. The robot is a self-driving vehicle, so its route uses the traffic at the moment it leaves, each stop's time comes from that route, and the route map shows how many minutes traffic adds. The team shares one key, so ask Sean for it in a private message, the same as the Stripe keys. Without the key, the site still runs: addresses get approximate spots near downtown (only the house number, city, and ZIP code get checked), routes come from the free OpenStreetMap road route server (which has no traffic), and the map uses OpenStreetMap.
 
 **How to get a Google Maps API key (step by step):**
 
@@ -117,6 +117,7 @@ Git ignores `.env`, so it never gets uploaded. Everyone makes their own. The dat
 7. Copy your key and paste it into your `.env` file next to `GOOGLE_MAPS_API_KEY=`.
 8. (Optional but recommended) Click **Edit API key** on the screen, and under **API restrictions**, select the 3 APIs above (Geocoding API, Routes API, and Maps JavaScript API) so the key is restricted to our delivery services. Leave **Application restrictions** on **None**, because our server uses the key too and a website restriction would block it.
 9. (Optional but recommended) Open each of the 3 APIs, go to its **Quotas** tab, and lower the requests per day to a few hundred so the key can never run up a bill.
+10. (Recommended for a site other people use) The route maps load in the browser, so anyone logged in can see the key they're given. Make a second key just for them: create another API key, select only **Maps JavaScript API** under **API restrictions**, and under **Application restrictions** pick **Websites** and add your site, like `http://localhost:3000/*`. Put it in `.env` next to `GOOGLE_MAPS_BROWSER_KEY=`. The maps then get that key, and the main key never leaves the server. Without it, logged in users get the main key, and people who aren't logged in never get a key.
 
 **What SESSION_SECRET is for:** when you log in, the server gives your browser a cookie with a session ID, and it signs that cookie using this secret. When the cookie comes back, the server checks the signature, so nobody can edit their cookie to pretend to be someone else. The secret has to stay private, which is why it goes in `.env` instead of the code. If it's missing, the server uses a test secret that's written in the code, which is fine on your own computer but not safe anywhere real. If you change it, everyone gets logged out.
 
@@ -172,6 +173,7 @@ Without Stripe keys, checkout shows a practice payment instead, where you pick w
     address.js         checks delivery addresses for checkout and My Account
     routes/            the API routes (users, accounts, cart, orders, deliveries, employee, inventory, products, transactions, notifications)
     notify.js          saves notifications for customers, employees, and managers
+    finish-deliveries.js marks orders delivered and trips finished once the robot's planned time passes
     cancel-order.js    cancels and refunds an order, for managers cancelling one and for deleted accounts
     data/schema.sql    creates the database, tables, and sample products
     public/index.html  the header, nav, and footer that every page shares
@@ -192,10 +194,10 @@ Each page is its own file in `public/js/pages`. The part of the URL after the # 
 * `#/catalog` catalog.js
 * `#/cart` cart.js
 * `#/checkout` checkout.js
-* `#/orders` orders.js, where customers track their deliveries and press Got My Order once their groceries arrive
+* `#/orders` orders.js, where customers track their deliveries and press Got My Order once their groceries arrive. It only shows your own orders, even for employees and managers, and it checks for status changes every 15 seconds
 * `#/account` account.js, where customers save their delivery address and can delete their account
 * `#/employee` employee.js
-* `#/employee-packing` employee-packing.js
+* `#/employee-packing` employee-packing.js, where each item an employee confirms is saved right away, so leaving the page and coming back keeps the progress
 * `#/employee-shipping` employee-shipping.js, where employees pick a robot and send out a trip
 * `#/manager` manager.js
 * `#/employee-inventory` the same page for employees, who can check stock and change it but can't edit, add, or remove products
@@ -207,7 +209,7 @@ Each page is its own file in `public/js/pages`. The part of the URL after the # 
 
 All of these work. Only managers can cancel orders, so employees don't see the Cancel buttons.
 
-Every trip's route map (on the Employee Dashboard, on Waiting to Ship after a robot goes out, and on My Orders) has a Trip Simulation under it. Dragging its timeline moves the robot along the planned route, and it reaches each stop at its ETA. A trip that's out right now starts where the robot would be at this moment and keeps moving in real time. The simulation only moves the robot on the page and never changes an order. The code is in `public/js/robot-simulation.js`.
+Every trip's route map (on the Employee Dashboard, on Waiting to Ship after a robot goes out, and on My Orders) has a Trip Simulation under it. Dragging its timeline moves the robot along the planned route, and it reaches each stop at its ETA. A trip that's out right now starts where the robot would be at this moment and keeps moving in real time. The simulation only moves the robot on the page. The server marks each order delivered once the robot's time to reach it has passed, and finishes the trip once the robot is back at the store, so the robot is free again (`finish-deliveries.js`). Employees can still finish a trip early, and customers can still press Got My Order. The simulation code is in `public/js/robot-simulation.js`.
 
 Notifications show up under Notifications in the header, with the number of unread ones next to it, and opening the page marks them read. Customers get one whenever their order changes (placed, being packed, packed, out for delivery, delivered, failed, or cancelled) and when their card is declined. Employees get one for each new order to pack and when a customer presses Got My Order. Managers get one when a product drops to its low stock level or runs out, and when a delivery fails. Each one links to the page that needs attention. The code that saves them is in `notify.js`.
 
@@ -234,14 +236,15 @@ To work on a page, open its file and change what `show()` puts on the page. `cat
 * `POST /cart/items`, `PUT /cart/items/:id`, `DELETE /cart/items/:id` add, change, and remove cart items. A cart can't go over 200 lb, since that's all one robot can carry
 * `GET /stripe-key` the publishable key the checkout page needs for Stripe's card box
 * `POST /checkout` charges the card through Stripe and turns the cart into an order
-* `GET /orders`, `GET /orders/:id` a customer's own orders, or every order for staff
+* `GET /orders`, `GET /orders/:id` a customer's own orders, or every order for staff. `GET /orders?mine=1` gives anyone just their own orders, which is what My Orders uses
 * `PUT /orders/:id/status` move an order to its next status (employees and managers, but only managers can cancel)
 * `POST /orders/:id/cancel` cancel an order, refund it, and put its items back in stock (managers only)
 * `POST /orders/:id/received` a customer marks their own order delivered while it's out for delivery (customers only)
 * `POST /deliveries/batches` sends a robot out with staged orders and optimized multi-stop route with traffic (employees and managers only)
 * `GET /deliveries`, `GET /deliveries/:id`, `PUT /deliveries/:id/complete` robot trips
-* `GET /maps-key` Google Maps API key for the frontend interactive map
+* `GET /maps-key` the Google Maps key for the route maps, only for people who are logged in. It sends `GOOGLE_MAPS_BROWSER_KEY` when there is one
 * `GET /employee/orders` paid orders that need to be packed (employees and managers only)
+* `POST /employee/orders/:id/pack` saves one packed item for the packing page. The first one moves the order to Preparing (employees and managers only)
 * `GET /inventory` stock for every product (employees and managers)
 * `PATCH /inventory/:productId` raise or lower one product's stock (employees and managers)
 * `GET /transactions` payments and refunds from Stripe, matched to orders by Stripe ID (managers only)
@@ -253,6 +256,8 @@ The rest of the planned routes are in the API Design section of our Part 2 docum
 ## Status
 
 Everything planned for Part III is done: delivery routes and Google Maps (geocoding, multi-stop round-trip driving routes with traffic and the best stop order, the interactive map, and the trip simulation), password reset, account deletion, Docker, and testing with the test plan from Part 2. Our Part III document has the backlog with who did what, the meeting minutes, and the test results.
+
+For Part V we fixed the bugs another team found while testing our site: a different `DB_NAME` now works, streets and ZIP codes are checked against Google, checkout sent twice at once only charges once, the maps key is only for people who are logged in, cancelled orders don't show a route, orders are marked delivered once the robot reaches them, packing progress is saved, My Orders only shows your own orders and updates by itself, and the manager dashboard links to Accounts. `test/bug-fixes.test.js` tests them.
 
 ## Working on the repo
 

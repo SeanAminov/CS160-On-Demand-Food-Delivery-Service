@@ -183,10 +183,11 @@ async function renderPackingOrder(app, orderId) {
       return;
     }
 
+    // Start from what's already been packed, so leaving and coming back keeps the progress
     const confirmedQuantities = {};
 
     order.items.forEach((item) => {
-      confirmedQuantities[item.product_id] = 0;
+      confirmedQuantities[item.product_id] = item.packed_quantity || 0;
     });
 
     let packageType = '';
@@ -441,12 +442,22 @@ async function renderPackingOrder(app, orderId) {
           return;
         }
 
+        // The server saves each confirmed item, and the first one moves the order to Preparing
         try {
-          if (order.status === 'Pending') {
-            await updateStatus('Preparing');
+          const packResponse = await fetch(`/employee/orders/${order.order_id}/pack`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ product_id: item.product_id }),
+          });
+          const data = await packResponse.json();
+          if (!packResponse.ok) {
+            throw new Error(data.error || 'Could not save that item.');
           }
 
-          confirmedQuantities[item.product_id] += 1;
+          order.status = data.status;
+          data.packed.forEach((packed) => {
+            confirmedQuantities[packed.product_id] = packed.packed_quantity;
+          });
           renderPackingPage('Item confirmed.', false, true);
         } catch (error) {
           renderPackingPage(error.message, true, true);
