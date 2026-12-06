@@ -77,12 +77,27 @@ describe('Deliveries & Robot Pathway Trips API', () => {
     assert.ok(!('apiKey' in data));
   });
 
-  test('GET /maps-key returns API key payload once logged in', async () => {
+  test('GET /maps-key returns API key payload once logged in and prefers GOOGLE_MAPS_BROWSER_KEY', async () => {
     testSessionUser = { user_id: 1, role: 'customer', name: 'Shopper' };
-    const res = await fetch(`${baseUrl}/maps-key`);
-    assert.strictEqual(res.status, 200);
-    const data = await res.json();
-    assert.ok('apiKey' in data);
+    const savedApi = process.env.GOOGLE_MAPS_API_KEY;
+    const savedBrowser = process.env.GOOGLE_MAPS_BROWSER_KEY;
+    try {
+      process.env.GOOGLE_MAPS_API_KEY = 'server-only-key';
+      delete process.env.GOOGLE_MAPS_BROWSER_KEY;
+      let res = await fetch(`${baseUrl}/maps-key`);
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual((await res.json()).apiKey, 'server-only-key');
+
+      process.env.GOOGLE_MAPS_BROWSER_KEY = 'browser-restricted-key';
+      res = await fetch(`${baseUrl}/maps-key`);
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual((await res.json()).apiKey, 'browser-restricted-key');
+    } finally {
+      if (savedApi === undefined) delete process.env.GOOGLE_MAPS_API_KEY;
+      else process.env.GOOGLE_MAPS_API_KEY = savedApi;
+      if (savedBrowser === undefined) delete process.env.GOOGLE_MAPS_BROWSER_KEY;
+      else process.env.GOOGLE_MAPS_BROWSER_KEY = savedBrowser;
+    }
   });
 
   test('POST /deliveries/batches validates robot selection', async () => {

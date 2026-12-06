@@ -121,10 +121,10 @@ router.post('/checkout', loginVerification, async (req, res) => {
       });
     }
 
-    // Verify stock availability with row-level locks.
-    // This happens before the charge, so nobody pays for something we're out of.
+    // Verify stock availability with row-level locks in product_id order so concurrent
+    // checkouts for overlapping items cannot deadlock. Happens before charging.
     const stockBefore = {};
-    for (const item of items) {
+    for (const item of [...items].sort((a, b) => a.product_id - b.product_id)) {
       const [inv] = await conn.query(
         'SELECT quantity, reorder_level FROM Inventory WHERE product_id = ? FOR UPDATE',
         [item.product_id]

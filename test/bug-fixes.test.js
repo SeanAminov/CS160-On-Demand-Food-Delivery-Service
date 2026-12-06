@@ -2,11 +2,14 @@ const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const express = require('express');
 const session = require('express-session');
 const http = require('http');
 const pool = require('../db');
 const { schemaForConfiguredDatabase } = require('../db');
+const execFileAsync = promisify(execFile);
 
 // These tests use practice payments and the approximate map spots, so nothing here
 // reaches Stripe or Google. Each test file runs by itself, so this only changes this file.
@@ -34,9 +37,9 @@ describe('Fixes for the bugs the other team found', () => {
   // Everything this file makes, so it all gets cleaned up at the end
   const userIds = [];
   const tripIds = [];
-  // How many of the test product checkout took out of stock, to put back at the end
-  let stockTaken = 0;
+  // Isolated products created for this test file so parallel test files don't collide on stock
   let productId;
+  let secondProductId;
 
   const call = (method, urlPath, cookie, body) =>
     fetch(`${baseUrl}${urlPath}`, {
@@ -96,20 +99,22 @@ describe('Fixes for the bugs the other team found', () => {
     await new Promise((resolve) => server.listen(0, resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 
-    const [products] = await pool.query(`
-      SELECT p.product_id
-      FROM Products AS p
-      JOIN Inventory AS i ON p.product_id = i.product_id
-      WHERE p.active = TRUE AND i.quantity >= 5
-      LIMIT 1
-    `);
-    productId = products[0].product_id;
+    const [prod1] = await pool.query(
+      "INSERT INTO Products (name, category, description, price, weight, active) VALUES (?, 'Fruits', 'Bug fix test product 1', 4.49, 1.00, TRUE)",
+      [`Bug Fix Test Product A ${stamp}`]
+    );
+    productId = prod1.insertId;
+    await pool.query('INSERT INTO Inventory (product_id, quantity, reorder_level) VALUES (?, 50, 5)', [productId]);
+
+    const [prod2] = await pool.query(
+      "INSERT INTO Products (name, category, description, price, weight, active) VALUES (?, 'Fruits', 'Bug fix test product 2', 3.49, 1.00, TRUE)",
+      [`Bug Fix Test Product B ${stamp}`]
+    );
+    secondProductId = prod2.insertId;
+    await pool.query('INSERT INTO Inventory (product_id, quantity, reorder_level) VALUES (?, 50, 5)', [secondProductId]);
   });
 
   after(async () => {
-    if (stockTaken > 0) {
-      await pool.query('UPDATE Inventory SET quantity = quantity + ? WHERE product_id = ?', [stockTaken, productId]);
-    }
     if (tripIds.length > 0) {
       await pool.query('DELETE FROM Deliveries WHERE delivery_id IN (?)', [tripIds]);
     }
@@ -124,13 +129,17 @@ describe('Fixes for the bugs the other team found', () => {
       }
       await pool.query('DELETE FROM Users WHERE user_id IN (?)', [userIds]);
     }
+    const createdProducts = [productId, secondProductId].filter(Boolean);
+    if (createdProducts.length > 0) {
+      await pool.query('DELETE FROM Products WHERE product_id IN (?)', [createdProducts]);
+    }
     await new Promise((resolve) => server.close(resolve));
     await pool.end();
   });
 
   describe('A different DB_NAME', () => {
-    test('The lines that pick food_delivery_db are skipped, so DB_NAME decides where the tables go', () => {
-      const sql = 'CREATE DATABASE IF NOT EXISTS food_delivery_db;\nUSE food_delivery_db;\n\nCREATE TABLE IF NOT EXISTS Users (id INT);\n';
+    test('The lines that pick food_delivery_db are skipped (including CRLF), so DB_NAME decides where the tables go', () => {
+      const sql = 'CREATE DATABASE IF NOT EXISTS food_delivery_db;\r\nUSE food_delivery_db;\r\n\r\nCREATE TABLE IF NOT EXISTS Users (id INT);\r\n';
       const result = schemaForConfiguredDatabase(sql);
       assert.ok(!/CREATE DATABASE/i.test(result));
       assert.ok(!/^\s*USE\s/im.test(result));
@@ -140,6 +149,30 @@ describe('Fixes for the bugs the other team found', () => {
     test('Nothing left in the real schema.sql picks a database', () => {
       const schema = fs.readFileSync(path.join(__dirname, '..', 'data', 'schema.sql'), 'utf8');
       assert.ok(!schemaForConfiguredDatabase(schema).includes('food_delivery_db'));
+    });
+
+    test('initializeDatabase creates Products in an alternate DB_NAME and queries succeed', async () => {
+      const altDb = `ofs_test_alt_${stamp}`;
+      const script = `
+        const pool = require('./db');
+        (async () => {
+          await pool.initializeDatabase();
+          const [rows] = await pool.query('SELECT COUNT(*) AS count FROM Products WHERE active = TRUE');
+          console.log(JSON.stringify({ count: rows[0].count }));
+          await pool.query('DROP DATABASE IF EXISTS \`' + process.env.DB_NAME + '\`');
+          await pool.end();
+        })().catch(async (err) => {
+          try { await pool.query('DROP DATABASE IF EXISTS \`' + process.env.DB_NAME + '\`'); } catch {}
+          console.error(err);
+          process.exit(1);
+        });
+      `;
+      const { stdout } = await execFileAsync(process.execPath, ['-e', script], {
+        cwd: path.join(__dirname, '..'),
+        env: { ...process.env, DB_NAME: altDb }
+      });
+      const parsed = JSON.parse(stdout.trim().split('\n').pop());
+      assert.ok(parsed.count >= 16);
     });
   });
 
@@ -218,6 +251,113 @@ describe('Fixes for the bugs the other team found', () => {
         { number: '200', street: 'East Santa Clara Street', city: 'San Jose', zip: '95113' }
       ), /closest match/);
     });
+
+    test('A house number with no street name is turned down', async () => {
+      const result = await checkAddress(sanJose('123', '95112'));
+      assert.strictEqual(result.status, 400);
+      assert.match(result.error, /street name/);
+    });
+
+    test('Google partial matches and missing city or ZIP components are turned down', () => {
+      assert.match(addressMismatch(
+        { street: '123 Washingtn Sq', zip: '95112' },
+        { number: '123', street: 'Washington Square', city: 'San Jose', zip: '95112', partialMatch: true }
+      ), /couldn't find that street address/);
+      assert.match(addressMismatch(
+        { street: '1 Washington Square', zip: '95192' },
+        { number: '1', street: 'Washington Square', city: null, zip: '95112' }
+      ), /isn't in San Jose/);
+      assert.match(addressMismatch(
+        { street: '1 Washington Square', zip: '95192' },
+        { number: '1', street: 'Washington Square', city: 'San Jose', zip: null }
+      ), /verify the ZIP code/);
+    });
+
+    test('Trailing unit in street box and Google house number ranges still match', () => {
+      assert.strictEqual(addressMismatch(
+        { street: '1 Washington Sq Apt 2', zip: '95192' },
+        { number: '1', street: 'Washington Square', city: 'San Jose', zip: '95112' }
+      ), null);
+      assert.strictEqual(addressMismatch(
+        { street: '104 E Santa Clara St', zip: '95113' },
+        { number: '100-108', street: 'East Santa Clara Street', city: 'San Jose', zip: '95113' }
+      ), null);
+      assert.match(addressMismatch(
+        { street: '110 E Santa Clara St', zip: '95113' },
+        { number: '100-108', street: 'East Santa Clara Street', city: 'San Jose', zip: '95113' }
+      ), /closest match/);
+    });
+
+    test('PUT /profile/address and POST /checkout reject fake streets and wrong ZIPs when Google Geocoding is active', async () => {
+      const customer = await makeAccount('Address API Tester', 'customer');
+      const cookie = await logIn(customer.email);
+      const [cart] = await pool.query('INSERT INTO Carts (user_id) VALUES (?)', [customer.id]);
+      await pool.query('INSERT INTO CartItems (cart_id, product_id, quantity) VALUES (?, ?, 1)', [cart.insertId, productId]);
+
+      const realFetch = global.fetch;
+      const savedKey = process.env.GOOGLE_MAPS_API_KEY;
+      process.env.GOOGLE_MAPS_API_KEY = 'fake-test-google-key';
+      global.fetch = async (url, options) => {
+        const strUrl = String(url);
+        if (!strUrl.startsWith('https://maps.googleapis.com/maps/api/geocode/json')) {
+          return realFetch(url, options);
+        }
+        const addr = decodeURIComponent(strUrl.split('address=')[1].split('&')[0]);
+        if (addr.includes('Fake Street')) {
+          return new Response(JSON.stringify({
+            status: 'OK',
+            results: [{
+              partial_match: true,
+              geometry: { location: { lat: 37.335, lng: -121.881 } },
+              address_components: [
+                { types: ['postal_code'], long_name: '95112' },
+                { types: ['locality'], long_name: 'San Jose' }
+              ]
+            }]
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          status: 'OK',
+          results: [{
+            partial_match: false,
+            formatted_address: '1 Washington Sq, San Jose, CA 95192, USA',
+            geometry: { location: { lat: 37.3352, lng: -121.8811 } },
+            address_components: [
+              { types: ['street_number'], long_name: '1' },
+              { types: ['route'], long_name: 'Washington Square' },
+              { types: ['locality'], long_name: 'San Jose' },
+              { types: ['postal_code'], long_name: '95192' }
+            ]
+          }]
+        }), { status: 200 });
+      };
+
+      try {
+        const fakeSave = await call('PUT', '/profile/address', cookie, sanJose('123 Fake Street', '95112'));
+        assert.strictEqual(fakeSave.status, 422);
+
+        const wrongZipSave = await call('PUT', '/profile/address', cookie, sanJose('1 Washington Square', '95110'));
+        assert.strictEqual(wrongZipSave.status, 422);
+        assert.match((await wrongZipSave.json()).error, /95192, not 95110/);
+
+        const fakeCheckout = await call('POST', '/checkout', cookie, {
+          delivery_address: sanJose('123 Fake Street', '95112'),
+          practice_result: 'approved'
+        });
+        assert.strictEqual(fakeCheckout.status, 422);
+
+        const [savedUser] = await pool.query('SELECT address FROM Users WHERE user_id = ?', [customer.id]);
+        assert.strictEqual(savedUser[0].address, null);
+
+        const goodSave = await call('PUT', '/profile/address', cookie, sanJose('1 Washington Square', '95192'));
+        assert.strictEqual(goodSave.status, 200);
+        assert.strictEqual((await goodSave.json()).address, '1 Washington Square, San Jose, CA 95192');
+      } finally {
+        global.fetch = realFetch;
+        if (savedKey === undefined) delete process.env.GOOGLE_MAPS_API_KEY;
+        else process.env.GOOGLE_MAPS_API_KEY = savedKey;
+      }
+    });
   });
 
   describe('Adding to the cart twice at the same time', () => {
@@ -254,7 +394,6 @@ describe('Fixes for the bugs the other team found', () => {
         call('POST', '/checkout', cookie, body),
         call('POST', '/checkout', cookie, body)
       ]);
-      stockTaken += 1;
 
       const statuses = responses.map((res) => res.status).sort();
       assert.deepStrictEqual(statuses, [201, 400]);
@@ -270,6 +409,101 @@ describe('Fixes for the bugs the other team found', () => {
       assert.strictEqual(payments[0].count, 1);
       const [[after]] = await pool.query('SELECT quantity FROM Inventory WHERE product_id = ?', [productId]);
       assert.strictEqual(after.quantity, before.quantity - 1);
+    });
+
+    test('Two customers checking out overlapping items in opposite cart order do not deadlock', async () => {
+      const custA = await makeAccount('Concurrent A', 'customer');
+      const custB = await makeAccount('Concurrent B', 'customer');
+      const [cookieA, cookieB] = await Promise.all([logIn(custA.email), logIn(custB.email)]);
+
+      const [[beforeA]] = await pool.query('SELECT quantity FROM Inventory WHERE product_id = ?', [productId]);
+      const [[beforeB]] = await pool.query('SELECT quantity FROM Inventory WHERE product_id = ?', [secondProductId]);
+
+      const [cartA] = await pool.query('INSERT INTO Carts (user_id) VALUES (?)', [custA.id]);
+      const [cartB] = await pool.query('INSERT INTO Carts (user_id) VALUES (?)', [custB.id]);
+      await pool.query('INSERT INTO CartItems (cart_id, product_id, quantity) VALUES (?, ?, 1), (?, ?, 1)', [cartA.insertId, productId, cartA.insertId, secondProductId]);
+      await pool.query('INSERT INTO CartItems (cart_id, product_id, quantity) VALUES (?, ?, 1), (?, ?, 1)', [cartB.insertId, secondProductId, cartB.insertId, productId]);
+
+      const body = {
+        delivery_address: { street: '200 E Santa Clara St', city: 'San Jose', state: 'CA', zip: '95113' },
+        practice_result: 'approved'
+      };
+      const responses = await Promise.all([
+        call('POST', '/checkout', cookieA, body),
+        call('POST', '/checkout', cookieB, body)
+      ]);
+      assert.deepStrictEqual(responses.map((r) => r.status), [201, 201]);
+
+      const [[afterA]] = await pool.query('SELECT quantity FROM Inventory WHERE product_id = ?', [productId]);
+      const [[afterB]] = await pool.query('SELECT quantity FROM Inventory WHERE product_id = ?', [secondProductId]);
+      assert.strictEqual(afterA.quantity, beforeA.quantity - 2);
+      assert.strictEqual(afterB.quantity, beforeB.quantity - 2);
+    });
+
+    test('Stripe-mode simultaneous checkout only calls Stripe paymentIntents.create once with an idempotencyKey', async () => {
+      const customer = await makeAccount('Stripe Double Checkout', 'customer');
+      const [cart] = await pool.query('INSERT INTO Carts (user_id) VALUES (?)', [customer.id]);
+      await pool.query('INSERT INTO CartItems (cart_id, product_id, quantity) VALUES (?, ?, 1)', [cart.insertId, productId]);
+
+      let stripeCalls = 0;
+      let lastIdempotencyKey = null;
+      const stripePath = require.resolve('stripe');
+      const ordersPath = require.resolve('../routes/orders');
+      const origStripeCache = require.cache[stripePath];
+      const origOrdersCache = require.cache[ordersPath];
+      const savedSecret = process.env.STRIPE_SECRET_KEY;
+
+      process.env.STRIPE_SECRET_KEY = 'sk_test_mock_key';
+      require.cache[stripePath] = {
+        id: stripePath,
+        filename: stripePath,
+        loaded: true,
+        exports: () => ({
+          paymentIntents: {
+            create: async (_params, opts) => {
+              stripeCalls += 1;
+              lastIdempotencyKey = opts?.idempotencyKey;
+              return { id: `pi_mock_${stamp}`, status: 'succeeded' };
+            }
+          }
+        })
+      };
+      delete require.cache[ordersPath];
+
+      let mockServer;
+      try {
+        const stripeOrderRoutes = require('../routes/orders');
+        const stripeApp = express();
+        stripeApp.use(express.json());
+        stripeApp.use((req, _res, next) => {
+          req.session = { user: { user_id: customer.id, role: 'customer', name: 'Stripe Double Checkout' } };
+          next();
+        });
+        stripeApp.use('/', stripeOrderRoutes);
+        mockServer = http.createServer(stripeApp);
+        await new Promise((resolve) => mockServer.listen(0, resolve));
+        const mockBase = `http://127.0.0.1:${mockServer.address().port}`;
+
+        const body = JSON.stringify({
+          delivery_address: { street: '200 E Santa Clara St', city: 'San Jose', state: 'CA', zip: '95113' },
+          payment_method_id: 'pm_test_1234'
+        });
+        const [r1, r2] = await Promise.all([
+          fetch(`${mockBase}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }),
+          fetch(`${mockBase}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
+        ]);
+        assert.deepStrictEqual([r1.status, r2.status].sort(), [201, 400]);
+        assert.strictEqual(stripeCalls, 1);
+        assert.match(lastIdempotencyKey, /^ofs-checkout-[a-f0-9]{64}$/);
+      } finally {
+        if (mockServer) await new Promise((resolve) => mockServer.close(resolve));
+        if (savedSecret === undefined) delete process.env.STRIPE_SECRET_KEY;
+        else process.env.STRIPE_SECRET_KEY = savedSecret;
+        if (origStripeCache) require.cache[stripePath] = origStripeCache;
+        else delete require.cache[stripePath];
+        if (origOrdersCache) require.cache[ordersPath] = origOrdersCache;
+        else delete require.cache[ordersPath];
+      }
     });
   });
 

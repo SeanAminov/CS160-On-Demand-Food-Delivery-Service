@@ -18,7 +18,7 @@ const ZIPS_INSIDE = { '95192': '95112' };
 const SAME_WORDS = {
   street: 'st', avenue: 'ave', boulevard: 'blvd', drive: 'dr', road: 'rd', lane: 'ln',
   court: 'ct', place: 'pl', square: 'sq', parkway: 'pkwy', highway: 'hwy', terrace: 'ter',
-  circle: 'cir', saint: 'st', north: 'n', south: 's', east: 'e', west: 'w',
+  circle: 'cir', plaza: 'plz', alley: 'aly', expressway: 'expy', saint: 'st', north: 'n', south: 's', east: 'e', west: 'w',
   first: '1st', second: '2nd', third: '3rd', fourth: '4th', fifth: '5th', sixth: '6th',
   seventh: '7th', eighth: '8th', ninth: '9th', tenth: '10th', eleventh: '11th', twelfth: '12th'
 };
@@ -33,15 +33,34 @@ function streetWords(street) {
     .map((word) => SAME_WORDS[word] || word);
 }
 
+function numberMatches(typedNumber, foundNumber) {
+  const typedDigits = String(typedNumber || '').match(/^\d*/)[0];
+  if (!typedDigits) {
+    return false;
+  }
+  const range = /^(\d+)\s*-\s*(\d+)$/.exec(String(foundNumber || '').trim());
+  if (range) {
+    const n = Number(typedDigits);
+    return n >= Number(range[1]) && n <= Number(range[2]);
+  }
+  const foundDigits = String(foundNumber || '').match(/^\d*/)[0];
+  return typedDigits === foundDigits;
+}
+
 // Google always gives back its closest match, so this checks that the address it found
 // is the one the customer typed. It gives back what's wrong, or null when it matches.
 // found has the house number, street, city, and ZIP code Google found.
 function addressMismatch(parts, found) {
-  if (!found.number || !found.street) {
+  if (found.partialMatch || !found.number || !found.street) {
     return 'We couldn\'t find that street address. Please check the house number and street name.';
   }
 
-  const typed = streetWords(parts.street);
+  // Strip a trailing unit/suite typed inside the street box before comparing route names
+  const streetOnly = parts.street.replace(
+    /,?\s*(?:#\s*\S+.*|\b(?:apt|apartment|suite|ste|unit|bldg|building|fl|floor|rm|room)\b\.?\s+\S+.*)$/i,
+    ''
+  );
+  const typed = streetWords(streetOnly);
   const typedNumber = typed.shift();
   const foundWords = streetWords(found.street);
   const name = (words) => words.filter((word) => !DIRECTIONS.includes(word)).join(' ');
@@ -49,16 +68,17 @@ function addressMismatch(parts, found) {
   // but leaving it off is fine since Google fills it in
   const directionsMatch = typed.filter((word) => DIRECTIONS.includes(word))
     .every((word) => foundWords.includes(word));
-  const digits = (text) => String(text || '').match(/^\d*/)[0];
-  const sameNumber = digits(typedNumber) === digits(found.number);
 
-  if (!sameNumber || name(typed) !== name(foundWords) || !directionsMatch) {
+  if (!numberMatches(typedNumber, found.number) || name(typed) !== name(foundWords) || !directionsMatch) {
     return `We couldn't find ${parts.street} in San Jose. The closest match is ${found.number} ${found.street}, so please check the house number and street name.`;
   }
-  if (found.city && found.city.toLowerCase() !== 'san jose') {
+  if (!found.city || found.city.toLowerCase() !== 'san jose') {
     return 'That address isn\'t in San Jose. Please check the street name.';
   }
-  if (found.zip && found.zip !== parts.zip && ZIPS_INSIDE[parts.zip] !== found.zip) {
+  if (!found.zip) {
+    return 'We couldn\'t verify the ZIP code for that address. Please check the street address and ZIP code.';
+  }
+  if (found.zip !== parts.zip && ZIPS_INSIDE[parts.zip] !== found.zip) {
     return `That address is in ZIP code ${found.zip}, not ${parts.zip}. Please fix the ZIP code.`;
   }
   return null;
@@ -88,12 +108,15 @@ async function checkAddress(input) {
   }
   // A robot needs a house number to stop at, and a real one never starts with 0,
   // so an address like 0923 Washington Square is a typo
-  const houseNumber = /^(\d+)[a-z]?(\s|$)/i.exec(parts.street);
+  const houseNumber = /^(\d+)[a-z]?(?:\s+(.*))?$/i.exec(parts.street);
   if (!houseNumber) {
     return { status: 400, error: 'Please start the street address with the house number, like 1 Washington Square.' };
   }
   if (houseNumber[1].startsWith('0')) {
     return { status: 400, error: 'Please check the house number. House numbers don\'t start with 0.' };
+  }
+  if (!houseNumber[2] || !/\p{L}/u.test(houseNumber[2])) {
+    return { status: 400, error: 'Please include both a house number and a street name, like 1 Washington Square.' };
   }
   if (!/^\d{5}$/.test(parts.zip)) {
     return { status: 400, error: 'Please enter a 5 digit ZIP code.' };

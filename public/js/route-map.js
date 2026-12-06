@@ -93,9 +93,8 @@ async function fetchMapsKey() {
       return cachedApiKey;
     }
   } catch {
-    // If route fails, treat as no key
+    // If route fails, treat as no key without caching failure across login changes
   }
-  cachedApiKey = null;
   return null;
 }
 

@@ -22,7 +22,7 @@ const pool = mysql.createPool(config);
 // DB_NAME itself, so it skips those lines. Otherwise the tables would always go into
 // food_delivery_db, even when DB_NAME names a different database.
 function schemaForConfiguredDatabase(schemaSql) {
-  return schemaSql.replace(/^\s*(CREATE DATABASE|USE)\s[^;]*;[ \t]*$/gim, '');
+  return schemaSql.replace(/^\s*(CREATE DATABASE|USE)\s[^;]*;[ \t\r]*$/gim, '');
 }
 
 async function initializeDatabase() {

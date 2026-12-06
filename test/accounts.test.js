@@ -17,7 +17,7 @@ describe('Deleting accounts and product decimals', () => {
   const password = 'account_test_password_1';
   // Every account this file makes, so they all get cleaned up at the end
   const userIds = [];
-  // The product the test orders use
+  // Isolated product created for this test file so parallel test files don't collide on stock
   let productId;
 
   const call = (method, path, cookie, body) =>
@@ -82,20 +82,17 @@ describe('Deleting accounts and product decimals', () => {
     await new Promise((resolve) => server.listen(0, resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 
-    const [products] = await pool.query('SELECT product_id FROM Products WHERE active = TRUE LIMIT 1');
-    productId = products[0].product_id;
+    const [prodRes] = await pool.query(
+      "INSERT INTO Products (name, category, description, price, weight, active) VALUES (?, 'Fruits', 'Test product', 4.49, 1.00, TRUE)",
+      [`Account Test Product ${stamp}`]
+    );
+    productId = prodRes.insertId;
+    await pool.query('INSERT INTO Inventory (product_id, quantity, reorder_level) VALUES (?, 50, 5)', [productId]);
   });
 
   after(async () => {
     if (userIds.length > 0) {
-      const [orders] = await pool.query('SELECT order_id, status FROM Orders WHERE user_id IN (?)', [userIds]);
-
-      // Cancelling a test order put its 1 item back in stock, so take those back out
-      const cancelled = orders.filter((order) => order.status === 'Cancelled').length;
-      if (cancelled > 0) {
-        await pool.query('UPDATE Inventory SET quantity = quantity - ? WHERE product_id = ?', [cancelled, productId]);
-      }
-
+      const [orders] = await pool.query('SELECT order_id FROM Orders WHERE user_id IN (?)', [userIds]);
       const orderIds = orders.map((order) => order.order_id);
       if (orderIds.length > 0) {
         await pool.query('DELETE FROM Transactions WHERE order_id IN (?)', [orderIds]);
@@ -103,6 +100,9 @@ describe('Deleting accounts and product decimals', () => {
       }
       await pool.query('DELETE FROM Notifications WHERE user_id IN (?)', [userIds]);
       await pool.query('DELETE FROM Users WHERE user_id IN (?)', [userIds]);
+    }
+    if (productId) {
+      await pool.query('DELETE FROM Products WHERE product_id = ?', [productId]);
     }
     await new Promise((resolve) => server.close(resolve));
     await pool.end();

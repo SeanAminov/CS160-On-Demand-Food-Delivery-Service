@@ -171,7 +171,8 @@ async function geocodeAddress(address) {
       number: part('street_number')?.long_name || null,
       street: part('route')?.long_name || null,
       city: part('locality')?.long_name || null,
-      zip: part('postal_code')?.long_name || null
+      zip: part('postal_code')?.long_name || null,
+      partialMatch: Boolean(data.results[0].partial_match)
     }
   };
 }
